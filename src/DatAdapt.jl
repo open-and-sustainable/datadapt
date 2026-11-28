@@ -156,8 +156,32 @@ const DISCOUNT_RATE = 0.03
 # of the Value of Preventing Fatalities and Injuries in Preparing Economic
 # Analyses (March 2021), Table 2.
 const INJURY_SHARE = 0.047
-# GNI per capita, Atlas method (current US$), from the raw exposure table
+# GNI per capita, Atlas method (current US$), and GDP in current and constant
+# 2015 US$, from the raw exposure table
 const GNI_PER_CAPITA = "NY.GNP.PCAP.CD"
+const GDP_CURRENT = "NY.GDP.MKTP.CD"
+const GDP_CONSTANT = "NY.GDP.MKTP.KD"
+# How the processed tables state their money values, for their metadata
+const MONEY_NOTE = "Money values in constant 2015 US\$, converted from current " *
+    "US\$ as the World Bank converts its GDP: times the country's GDP in " *
+    "constant 2015 US\$ over its GDP in current US\$ of the year " *
+    "(NY.GDP.MKTP.KD / NY.GDP.MKTP.CD)."
+
+"""
+    constant_usd_factors(exposure) -> Dict{Tuple{String, Int}, Float64}
+
+The World Bank's conversion of current US\$ to constant 2015 US\$ for each
+country and year of the located exposure table `exposure` (long format, see
+`CountryMapping.locate_exposure`): its GDP in constant 2015 US\$ over its GDP
+in current US\$. Countries and years without both have none.
+"""
+function constant_usd_factors(exposure::DataFrame)
+    gdp(indicator) = Dict((row.country_code, row.year) => row.value for row in eachrow(exposure)
+                          if row.indicator == indicator && !ismissing(row.value))
+    current, constant = gdp(GDP_CURRENT), gdp(GDP_CONSTANT)
+    return Dict(key => constant[key] / value
+                for (key, value) in current if value > 0 && haskey(constant, key))
+end
 # The World Bank has no GNI per capita for Taiwan or North Korea, and their
 # neighbours' are far from theirs, so their losses are not valued.
 const NOT_VALUED = Set(["TWN", "PRK"])
@@ -187,37 +211,42 @@ function discounted_life_years(rows::DataFrame, r::Real)
 end
 
 """
-    value_human_losses(damage) -> DataFrame
+    value_damage(damage) -> DataFrame
 
-Add to the processed damage table the money value of its deaths and injuries,
-in thousands of US dollars at EM-DAT's constant prices like
-`total_damage_adjusted`:
+Put the money values of the processed damage table in constant 2015 US\$,
+converted as the World Bank converts its GDP (`constant_usd_factors`), and add
+the money value of its deaths and injuries:
 
+- `total_damage`: EM-DAT's damage, in thousands of current US\$, times 1,000
+  and the conversion of the country and year; missing where the World Bank has
+  no conversion;
 - `vsl`: the value of one death in the country and year, its discounted life
-  years times its GNI per capita, brought to constant prices with EM-DAT's
-  `CPI` (× 100 / CPI);
+  years times its GNI per capita, converted the same way;
 - `deaths_value` and `injuries_value`: `total_deaths` × `vsl` and
   `total_injured` × INJURY_SHARE × `vsl`;
-- `total_damage_monetized`: `total_damage_adjusted` + `deaths_value` +
+- `total_damage_monetized`: `total_damage` + `deaths_value` +
   `injuries_value`.
 
-A country and year with no GNI per capita, or no life table, takes the average
-of its land neighbours, or the nearest country's for an island
-(`CountryMapping.fill_from_map`). The columns are empty for the countries in
-NOT_VALUED.
+A country and year with no converted GNI per capita, or no life table, takes
+the average of its land neighbours, or the nearest country's for an island
+(`CountryMapping.fill_from_map`). The value columns are empty for the
+countries in NOT_VALUED.
 """
-function value_human_losses(damage::DataFrame)
+function value_damage(damage::DataFrame)
     exposure, rows = DatabaseAccess.with_connection(DB_PATH_RAW; readonly = true) do con
-        (DataFrame(DBInterface.execute(con,
-             "SELECT * FROM exposure WHERE indicator = '$GNI_PER_CAPITA'")),
+        (DataFrame(DBInterface.execute(con, "SELECT * FROM exposure WHERE indicator IN " *
+             "('$GNI_PER_CAPITA', '$GDP_CURRENT', '$GDP_CONSTANT')")),
          DataFrame(DBInterface.execute(con, """
              SELECT p.ISO3_code AS code, p.Time AS year, p.PopTotal AS pop, l.ex AS ex
              FROM population_by_age p
              JOIN life_expectancy_by_age l USING (ISO3_code, Time, AgeGrpStart)""")))
     end
     exposure = CountryMapping.locate_exposure(exposure)
-    gni = Dict((row.country_code, row.year) => row.value
-               for row in eachrow(exposure) if !ismissing(row.value))
+    factor = constant_usd_factors(exposure)
+    gni = Dict((row.country_code, row.year) => row.value * factor[(row.country_code, row.year)]
+               for row in eachrow(exposure)
+               if row.indicator == GNI_PER_CAPITA && !ismissing(row.value) &&
+                  haskey(factor, (row.country_code, row.year)))
     un_codes = CountryMapping.life_table_codes(HazardDataFetch.HAZARD_UNITS_PATH)
     on_map = Dict(zip(un_codes.un_code, un_codes.code))
     rows.code = [get(on_map, code, code) for code in rows.code]
@@ -231,59 +260,80 @@ function value_human_losses(damage::DataFrame)
         HazardDataFetch.map_neighbours(lacking)
 
     valued = copy(damage)
-    valued.vsl = map(zip(country_years, damage.CPI)) do ((code, year), cpi)
+    valued.total_damage = Union{Missing, Float64}[d * 1000 * get(factor, key, missing)
+                                                  for (d, key) in zip(damage.total_damage, country_years)]
+    valued.vsl = map(country_years) do (code, year)
         code in NOT_VALUED && return missing
         income = CountryMapping.fill_from_map(gni, code, year, neighbours)
         years = CountryMapping.fill_from_map(life_years, code, year, neighbours)
-        return years * income * 100 / cpi / 1000
+        return years * income
     end
     valued.deaths_value = valued.total_deaths .* valued.vsl
     valued.injuries_value = valued.total_injured .* INJURY_SHARE .* valued.vsl
     valued.total_damage_monetized =
-        valued.total_damage_adjusted .+ valued.deaths_value .+ valued.injuries_value
-    logmsg("Valued deaths and injuries of $(nrow(valued)) rows; $(count(filled)) rows take " *
+        valued.total_damage .+ valued.deaths_value .+ valued.injuries_value
+    logmsg("Valued $(nrow(valued)) rows; $(count(ismissing, valued.total_damage)) have no " *
+           "World Bank conversion for their damage; $(count(filled)) rows take " *
            "neighbouring countries' GNI per capita or life table, " *
            "$(count(ismissing, valued.vsl)) are not valued.")
     return valued
 end
 
 """
+    balance_damage(damage, countries) -> DataFrame
+
+Every country in `countries`, every disaster type of `damage` and every year
+from 1980, or from the year the country came into being
+(`CountryMapping.COUNTRY_START_YEAR`), to 2025: where EM-DAT has no record, a
+row with no records and 0 deaths, injured, affected, homeless and damage. Rows
+of events located in a country before it came into being are kept as they are.
+"""
+function balance_damage(damage::DataFrame, countries::AbstractVector{<:AbstractString})
+    types = sort!(unique(damage."Disaster Type"))
+    present = Set(zip(damage.ISO, damage."Disaster Type", damage."Start Year"))
+    added = [(c, t, y) for c in countries
+             for y in max(START_YEAR, get(CountryMapping.COUNTRY_START_YEAR, c, START_YEAR)):END_YEAR
+             for t in types if !((c, t, y) in present)]
+    none = DataFrame("ISO" => String[a[1] for a in added],
+                     "Disaster Type" => String[a[2] for a in added],
+                     "Start Year" => Int[a[3] for a in added])
+    none.iso_emdat = fill(missing, nrow(none))
+    none.record_count = zeros(Int, nrow(none))
+    for col in ("total_deaths", "total_injured", "total_affected", "total_homeless", "total_damage")
+        none[!, col] = zeros(nrow(none))
+    end
+    return sort!(vcat(damage, none; cols = :setequal), ["ISO", "Start Year", "Disaster Type"])
+end
+
+"""
     capital_stock_country_year(capital, gdp) -> DataFrame
 
-The capital stock in current US\$ of every country and year of the raw table
-`capital_stock` that has one, as `country_code`, `year` and:
+The capital stock of every country and year of the raw table `capital_stock`
+that has one and has a GDP in `gdp`, the World Bank's GDP keyed by (country,
+year), as `country_code`, `year` and:
 
-- `capital_stock_current_usd`: PWT's own measure, `cn` × `pl_n` × 10⁶ (PWT
-  is in millions);
-- `capital_stock_current_usd_wb_aligned`: PWT's capital stock over its GDP,
-  both at market exchange rates (`cn` × `pl_n` over `cgdpo` × `pl_gdpo`),
-  times the World Bank's GDP in current US\$ of the country and year in
-  `gdp`, keyed by (country, year), so the stock is converted to dollars as
-  that GDP is; missing where either GDP is;
-- `structures_current_usd` and `structures_current_usd_wb_aligned`: the
-  residential and non-residential structures of each, the share of
+- `capital_stock`: PWT's capital stock over its GDP, both at current prices
+  and converted at the same exchange rate (`cn` × `pl_n` over `cgdpo` ×
+  `pl_gdpo`), times the GDP in `gdp`, so the stock is in that GDP's prices and
+  currency;
+- `structures`: its residential and non-residential structures, the share of
   `Nc_Struc` in the current-cost net stock of the four assets, missing where
   any of them is.
 
 PWT's country codes are the country map's.
 """
 function capital_stock_country_year(capital::DataFrame, gdp::AbstractDict)
-    rows = capital[.!ismissing.(capital.cn) .& .!ismissing.(capital.pl_n), :]
-    own = Float64.(rows.cn .* rows.pl_n .* 1e6)
-    aligned = map(eachrow(rows), own) do row, k
-        pwt_gdp = row.cgdpo * row.pl_gdpo * 1e6
-        wb_gdp = get(gdp, (row.countrycode, row.year), missing)
-        (ismissing(pwt_gdp) || pwt_gdp <= 0 || ismissing(wb_gdp)) && return missing
-        return Float64(k / pwt_gdp * wb_gdp)
+    rows = filter(capital) do row
+        !any(ismissing, (row.cn, row.pl_n, row.cgdpo, row.pl_gdpo)) &&
+            row.cgdpo * row.pl_gdpo > 0 && haskey(gdp, (row.countrycode, row.year))
     end
+    stock = Float64[row.cn * row.pl_n / (row.cgdpo * row.pl_gdpo) * gdp[(row.countrycode, row.year)]
+                    for row in eachrow(rows)]
     assets = rows.Nc_Struc .+ rows.Nc_Mach .+ rows.Nc_TraEq .+ rows.Nc_Other
-    share = Union{Missing, Float64}[(ismissing(a) || a <= 0) ? missing : s / a
-                                    for (s, a) in zip(rows.Nc_Struc, assets)]
+    structures = Union{Missing, Float64}[(ismissing(a) || a <= 0) ? missing : k * s / a
+                                         for (k, s, a) in zip(stock, rows.Nc_Struc, assets)]
     return DataFrame(country_code = String.(rows.countrycode), year = Int.(rows.year),
-                     capital_stock_current_usd = own,
-                     capital_stock_current_usd_wb_aligned = Vector{Union{Missing, Float64}}(aligned),
-                     structures_current_usd = own .* share,
-                     structures_current_usd_wb_aligned = aligned .* share)
+                     capital_stock = stock, structures = structures)
 end
 
 function transform_data(table::String)
@@ -298,13 +348,18 @@ function transform_data(table::String)
             "src/DataTransform/damage_country_event_year.prql";
             tables = Dict("damage_located" => located))
         nrow(D_processed) > 0 || error("The damage PRQL step returned no rows; nothing written.")
-        D_processed = value_human_losses(D_processed)
+        D_processed = balance_damage(D_processed,
+            CountryMapping.map_countries(HazardDataFetch.HAZARD_UNITS_PATH))
+        D_processed = value_damage(D_processed)
         DatabaseAccess.with_connection(DB_PATH_PROCESSED) do con
             DatabaseAccess.write_duckdb_table!(D_processed, con, "damage_country_event_year")
             DatabaseAccess.update_metadata!(con, "damage_country_event_year",
                 START_YEAR, END_YEAR,
                 "Derived from the raw tables damage, population_by_age, " *
-                "life_expectancy_by_age and exposure. Sources: " * DAMAGE_SOURCE *
+                "life_expectancy_by_age and exposure. Every country of the map, disaster " *
+                "type and year from 1980, or from the year the country came into being; " *
+                "where EM-DAT has no record, the losses are 0. " *
+                MONEY_NOTE * " Sources: " * DAMAGE_SOURCE *
                 "; " * WPP_SOURCE * "; " * EXPOSURE_SOURCE)
         end
     elseif table == "exposure"
@@ -319,16 +374,26 @@ function transform_data(table::String)
             "src/DataTransform/exposure_country_year.prql";
             tables = Dict("exposure_located" => located))
         nrow(E_processed) > 0 || error("The exposure PRQL step returned no rows; nothing written.")
-        # Countries the World Bank has no series for, such as Taiwan, keep
-        # their capital stock in rows of their own
-        gdp = Dict((row.country_code, row.year) => row.gdp_current_usd
-                   for row in eachrow(E_processed) if !ismissing(row.gdp_current_usd))
-        E_processed = sort!(outerjoin(E_processed, capital_stock_country_year(capital, gdp),
-                                      on = [:country_code, :year]), [:country_code, :year])
+        # Money values in constant 2015 US$: the World Bank's GDP is already,
+        # GNI per capita is converted as the World Bank converts its GDP, and
+        # the capital stock takes PWT's ratio of capital to GDP times that GDP
+        factor = constant_usd_factors(located)
+        E_processed.gni_per_capita = Union{Missing, Float64}[
+            v * get(factor, (c, y), missing) for (v, c, y) in
+            zip(E_processed.gni_per_capita_current_usd, E_processed.country_code, E_processed.year)]
+        gdp = Dict((row.country_code, row.year) => row.gdp
+                   for row in eachrow(E_processed) if !ismissing(row.gdp))
+        E_processed = leftjoin(E_processed, capital_stock_country_year(capital, gdp),
+                               on = [:country_code, :year])
+        E_processed = sort!(select(E_processed, :country_code, :year, :population_total,
+            :surface_area_sq_km, :population_density, :gdp, :gdp_growth_annual_percent,
+            :gni_per_capita, :gni_per_capita_ppp_usd, :capital_stock, :structures),
+            [:country_code, :year])
         DatabaseAccess.with_connection(DB_PATH_PROCESSED) do con
             DatabaseAccess.write_duckdb_table!(E_processed, con, "exposure_country_year")
             DatabaseAccess.update_metadata!(con, "exposure_country_year",
                 START_YEAR, END_YEAR, "Derived from the raw tables exposure and capital_stock. " *
+                MONEY_NOTE * " GNI per capita, PPP, in current international \$. " *
                 "Sources: " * EXPOSURE_SOURCE * "; " * CAPITAL_STOCK_SOURCE)
         end
     elseif table == "hazard"

@@ -761,7 +761,7 @@ end
         @test isequal(df.Nc_Other, [missing, 0.0, missing])
     end
 
-    @testset "capital stock in current US dollars" begin
+    @testset "capital stock in the World Bank's GDP prices" begin
         raw = DataFrame(countrycode = ["AIA", "USA", "USA", "TWN", "NOR"],
                         year = [1980, 1980, 2023, 2000, 2000],
                         cn = [missing, 2.0, 3.0, 4.0, 2.0], pl_n = [missing, 0.25, 1.5, 0.5, 1.0],
@@ -770,18 +770,47 @@ end
                         Nc_TraEq = [missing, 1.0, 1.0, missing, 0.0], Nc_Other = [missing, 0.0, 2.0, 0.0, 0.0])
         gdp = Dict(("USA", 1980) => 3e6, ("USA", 2023) => 1e6, ("NOR", 2000) => 5e6)
         k = DatAdapt.capital_stock_country_year(raw, gdp)
-        @test k.country_code == ["USA", "USA", "TWN", "NOR"] && k.year == [1980, 2023, 2000, 2000]
-        # PWT's own measure, cn × pl_n in millions
-        @test k.capital_stock_current_usd ≈ [0.5e6, 4.5e6, 2.0e6, 2.0e6]
-        # PWT's capital over its GDP, times the World Bank's GDP; missing
-        # where either GDP is
-        @test k.capital_stock_current_usd_wb_aligned[1:2] ≈ [0.5 / 0.5 * 3e6, 4.5 / 1.5 * 1e6]
-        @test all(ismissing, k.capital_stock_current_usd_wb_aligned[3:4])
-        # The structures share of the four assets, for both measures
-        @test k.structures_current_usd[[1, 2, 4]] ≈ [0.5e6 * 6 / 8, 4.5e6 * 8 / 12, 2.0e6 * 1 / 2]
-        @test k.structures_current_usd_wb_aligned[1:2] ≈ [3e6 * 6 / 8, 3e6 * 8 / 12]
-        @test ismissing(k.structures_current_usd[3])
-        @test all(ismissing, k.structures_current_usd_wb_aligned[3:4])
+        # Only where PWT has its capital stock and GDP, and the World Bank its
+        # GDP: not Anguilla (no stock), Taiwan (no World Bank GDP) or Norway
+        # (no PWT price level of GDP)
+        @test k.country_code == ["USA", "USA"] && k.year == [1980, 2023]
+        # PWT's capital over its GDP, times the World Bank's GDP
+        @test k.capital_stock ≈ [0.5 / 0.5 * 3e6, 4.5 / 1.5 * 1e6]
+        # The structures share of the four assets
+        @test k.structures ≈ [3e6 * 6 / 8, 3e6 * 8 / 12]
+    end
+
+    @testset "World Bank conversion to constant 2015 US dollars" begin
+        located = DataFrame(country_code = ["USA", "USA", "NOR", "NOR", "TWN", "VEN", "VEN"],
+                            year = [2000, 2000, 2000, 2000, 2000, 2020, 2020],
+                            indicator = ["NY.GDP.MKTP.CD", "NY.GDP.MKTP.KD", "NY.GDP.MKTP.CD",
+                                         "NY.GDP.MKTP.KD", "NY.GDP.MKTP.CD", "NY.GDP.MKTP.CD",
+                                         "NY.GDP.MKTP.KD"],
+                            value = [10.0, 15.0, 8.0, 6.0, 4.0, 2.0, missing])
+        f = DatAdapt.constant_usd_factors(located)
+        # Constant over current GDP, only where both are there
+        @test f == Dict(("USA", 2000) => 1.5, ("NOR", 2000) => 0.75)
+    end
+
+    @testset "damage panel from the year a country came into being" begin
+        damage = DataFrame("ISO" => ["SSD", "NOR"], "Disaster Type" => ["Flood", "Storm"],
+                           "Start Year" => [2008, 1990], "iso_emdat" => ["SSD", "NOR"],
+                           "record_count" => [1, 2], "total_deaths" => [5.0, 1.0],
+                           "total_injured" => [0.0, 0.0], "total_affected" => [10.0, 0.0],
+                           "total_homeless" => [0.0, 0.0], "total_damage" => [0.0, 3.0])
+        b = DatAdapt.balance_damage(damage, ["NOR", "SSD"])
+        row(iso, year, type) = b[(b.ISO .== iso) .& (b."Start Year" .== year) .&
+                                 (b."Disaster Type" .== type), :]
+        # Norway in every year from 1980, South Sudan from 2011, both with
+        # the two types, and South Sudan's record of 2008
+        @test nrow(b) == 2 * (46 + 15) + 1
+        @test nrow(row("SSD", 2008, "Flood")) == 1 && only(row("SSD", 2008, "Flood").total_deaths) == 5.0
+        @test !any((b.ISO .== "SSD") .& (b."Start Year" .< 2011) .& (b."Disaster Type" .== "Storm"))
+        # No record is no loss
+        none = row("NOR", 1990, "Flood")
+        @test none.record_count == [0] && none.total_deaths == [0.0] && none.total_damage == [0.0]
+        @test ismissing(only(none.iso_emdat))
+        @test only(row("NOR", 1990, "Storm").total_damage) == 3.0
     end
 
     @testset "UN population files keep countries only" begin

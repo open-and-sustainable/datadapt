@@ -77,6 +77,41 @@ function locate_damage_events(damage::DataFrame)
     return filter(row -> !isempty(row.ISO), located)
 end
 
+"""
+    map_countries(units_path) -> Vector{String}
+
+The countries of the shared map, from the map table at `units_path`.
+"""
+map_countries(units_path::String) =
+    sort!(unique(skipmissing(CSV.read(units_path, DataFrame; types = String).code)))
+
+# The year each country of the map that came into being after 1980 did so, as
+# a state or as a territory of its own. Before that year a country has no
+# damage rows other than those of the events located in it: it did not exist,
+# so no record is not a loss of 0. Germany and Yemen are not listed: every
+# event of the two states that united in each is assigned to it.
+const COUNTRY_START_YEAR = Dict(
+    # The Soviet Union: the Baltic states' independence was recognized in
+    # September 1991, the other republics' at its dissolution in December
+    "ARM" => 1991, "AZE" => 1991, "BLR" => 1991, "EST" => 1991, "GEO" => 1991,
+    "KAZ" => 1991, "KGZ" => 1991, "LTU" => 1991, "LVA" => 1991, "MDA" => 1991,
+    "RUS" => 1991, "TJK" => 1991, "TKM" => 1991, "UKR" => 1991, "UZB" => 1991,
+    # Yugoslavia, then Serbia and Montenegro, then Kosovo's declaration
+    "SVN" => 1991, "HRV" => 1991, "MKD" => 1991, "BIH" => 1992,
+    "SRB" => 2006, "MNE" => 2006, "XKO" => 2008,
+    # Czechoslovakia
+    "CZE" => 1993, "SVK" => 1993,
+    # Eritrea from Ethiopia, Timor-Leste (Indonesian to 1999, then under the
+    # UN) and South Sudan from Sudan
+    "ERI" => 1993, "TLS" => 2002, "SSD" => 2011,
+    # The Trust Territory of the Pacific Islands
+    "FSM" => 1986, "MHL" => 1986, "PLW" => 1994,
+    # The Netherlands Antilles: Aruba left them in 1986, and they were
+    # dissolved in 2010
+    "ABW" => 1986, "CUW" => 2010, "SXM" => 2010, "BES" => 2010,
+    # Separated from Guadeloupe
+    "BLM" => 2007, "MAF" => 2007)
+
 # World Bank aggregates (regions, income groups, lending groups, the world),
 # as classified by the World Bank's own country list
 # (https://api.worldbank.org/v2/country, region "Aggregates"), downloaded

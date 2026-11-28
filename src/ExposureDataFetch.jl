@@ -67,17 +67,19 @@ function read_pwt_sheet(path::String, columns::Vector{String}, start_year::Int, 
     return filter(row -> start_year <= row.year <= end_year, df)
 end
 
-function fetch_exposure_data(start_year::Int, end_year::Int)
+const EXPOSURE_INDICATORS = [
+    "SP.POP.TOTL",         # Population, total
+    "AG.SRF.TOTL.K2",      # Surface area (sq. km)
+    "EN.POP.DNST",         # Population density (people per sq. km of land area)
+    "NY.GDP.MKTP.CD",      # GDP (current US$)
+    "NY.GDP.MKTP.KD",      # GDP (constant 2015 US$)
+    "NY.GDP.MKTP.KD.ZG",   # GDP growth (annual %)
+    "NY.GNP.PCAP.CD",      # GNI per capita, Atlas method (current US$)
+    "NY.GNP.PCAP.PP.CD"    # GNI per capita, PPP (current international $)
+]
+
+function fetch_exposure_data(start_year::Int, end_year::Int; indicators::Vector{String} = EXPOSURE_INDICATORS)
     base_url = "https://api.worldbank.org/v2/country/all/indicator/"
-    indicators = [
-        "SP.POP.TOTL",         # Population, total
-        "AG.SRF.TOTL.K2",      # Surface area (sq. km)
-        "EN.POP.DNST",         # Population density (people per sq. km of land area)
-        "NY.GDP.MKTP.CD",      # GDP (current US$)
-        "NY.GDP.MKTP.KD.ZG",   # GDP growth (annual %)
-        "NY.GNP.PCAP.CD",      # GNI per capita, Atlas method (current US$)
-        "NY.GNP.PCAP.PP.CD"    # GNI per capita, PPP (current international $)
-    ]
 
     data_frames = DataFrame[]
 
