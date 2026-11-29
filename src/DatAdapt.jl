@@ -161,26 +161,69 @@ const INJURY_SHARE = 0.047
 const GNI_PER_CAPITA = "NY.GNP.PCAP.CD"
 const GDP_CURRENT = "NY.GDP.MKTP.CD"
 const GDP_CONSTANT = "NY.GDP.MKTP.KD"
+# The year whose prices and dollars the processed money values are in, the
+# Penn World Table's reference year
+const BASE_YEAR = 2021
 # How the processed tables state their money values, for their metadata
-const MONEY_NOTE = "Money values in constant 2015 US\$, converted from current " *
+const MONEY_NOTE = "Money values in constant 2021 US\$, converted from current " *
     "US\$ as the World Bank converts its GDP: times the country's GDP in " *
     "constant 2015 US\$ over its GDP in current US\$ of the year " *
-    "(NY.GDP.MKTP.KD / NY.GDP.MKTP.CD)."
+    "(NY.GDP.MKTP.KD / NY.GDP.MKTP.CD), and from 2015 to 2021 US dollars " *
+    "times the US GDP in current over constant 2015 US\$ of 2021."
+
+"""
+    usd_rebase(exposure) -> Float64
+
+The change in US prices from 2015 to BASE_YEAR, which turns constant 2015 US\$
+into constant BASE_YEAR US\$: the US GDP in current US\$ over its GDP in
+constant 2015 US\$ in BASE_YEAR, from the located exposure table `exposure`.
+"""
+function usd_rebase(exposure::DataFrame)
+    value(indicator) = only(row.value for row in eachrow(exposure)
+                            if row.country_code == "USA" && row.year == BASE_YEAR &&
+                               row.indicator == indicator && !ismissing(row.value))
+    return value(GDP_CURRENT) / value(GDP_CONSTANT)
+end
 
 """
     constant_usd_factors(exposure) -> Dict{Tuple{String, Int}, Float64}
 
-The World Bank's conversion of current US\$ to constant 2015 US\$ for each
-country and year of the located exposure table `exposure` (long format, see
-`CountryMapping.locate_exposure`): its GDP in constant 2015 US\$ over its GDP
-in current US\$. Countries and years without both have none.
+The conversion of current US\$ to constant 2021 US\$ for each country and year
+of the located exposure table `exposure` (long format, see
+`CountryMapping.locate_exposure`): the World Bank's, its GDP in constant 2015
+US\$ over its GDP in current US\$, times `usd_rebase`. Countries and years
+without both have none.
 """
 function constant_usd_factors(exposure::DataFrame)
     gdp(indicator) = Dict((row.country_code, row.year) => row.value for row in eachrow(exposure)
                           if row.indicator == indicator && !ismissing(row.value))
     current, constant = gdp(GDP_CURRENT), gdp(GDP_CONSTANT)
-    return Dict(key => constant[key] / value
+    rebase = usd_rebase(exposure)
+    return Dict(key => constant[key] / value * rebase
                 for (key, value) in current if value > 0 && haskey(constant, key))
+end
+
+# How the processed tables state their money values in PPP, for their metadata
+const PPP_NOTE = "The columns ending in _ppp are in constant 2021 international \$ " *
+    "(PPP), converted from current US\$ with the Penn World Table: times the " *
+    "country's real GDP at constant 2021 national prices over its GDP at current " *
+    "prices and exchange rates of the year (rgdpna / (cgdpo × pl_gdpo))."
+
+"""
+    ppp_factors(capital) -> Dict{Tuple{String, Int}, Float64}
+
+The conversion of current US\$ to constant 2021 international \$ (PPP) for each
+country and year of the raw table `capital_stock` (PWT 11.0): its real GDP at
+constant 2021 national prices, in 2021 US\$ at 2021 PPPs (`rgdpna`), over its
+GDP at current prices and exchange rates, its GDP at current PPPs times their
+price level (`cgdpo` × `pl_gdpo`). Countries and years without these have none.
+PWT's country codes are the country map's.
+"""
+function ppp_factors(capital::DataFrame)
+    return Dict((String(row.countrycode), Int(row.year)) => row.rgdpna / (row.cgdpo * row.pl_gdpo)
+                for row in eachrow(capital)
+                if !any(ismissing, (row.rgdpna, row.cgdpo, row.pl_gdpo)) &&
+                   row.cgdpo * row.pl_gdpo > 0)
 end
 # The World Bank has no GNI per capita for Taiwan or North Korea, and their
 # neighbours' are far from theirs, so their losses are not valued.
@@ -213,7 +256,7 @@ end
 """
     value_damage(damage) -> DataFrame
 
-Put the money values of the processed damage table in constant 2015 US\$,
+Put the money values of the processed damage table in constant 2021 US\$,
 converted as the World Bank converts its GDP (`constant_usd_factors`), and add
 the money value of its deaths and injuries:
 
@@ -225,7 +268,10 @@ the money value of its deaths and injuries:
 - `deaths_value` and `injuries_value`: `total_deaths` × `vsl` and
   `total_injured` × INJURY_SHARE × `vsl`;
 - `total_damage_monetized`: `total_damage` + `deaths_value` +
-  `injuries_value`.
+  `injuries_value`;
+- the same five columns in constant 2021 international \$ (PPP), ending in
+  `_ppp`, converted with the Penn World Table (`ppp_factors`) in place of the
+  World Bank.
 
 A country and year with no converted GNI per capita, or no life table, takes
 the average of its land neighbours, or the nearest country's for an island
@@ -233,49 +279,57 @@ the average of its land neighbours, or the nearest country's for an island
 countries in NOT_VALUED.
 """
 function value_damage(damage::DataFrame)
-    exposure, rows = DatabaseAccess.with_connection(DB_PATH_RAW; readonly = true) do con
+    exposure, rows, capital = DatabaseAccess.with_connection(DB_PATH_RAW; readonly = true) do con
         (DataFrame(DBInterface.execute(con, "SELECT * FROM exposure WHERE indicator IN " *
              "('$GNI_PER_CAPITA', '$GDP_CURRENT', '$GDP_CONSTANT')")),
          DataFrame(DBInterface.execute(con, """
              SELECT p.ISO3_code AS code, p.Time AS year, p.PopTotal AS pop, l.ex AS ex
              FROM population_by_age p
-             JOIN life_expectancy_by_age l USING (ISO3_code, Time, AgeGrpStart)""")))
+             JOIN life_expectancy_by_age l USING (ISO3_code, Time, AgeGrpStart)""")),
+         DataFrame(DBInterface.execute(con, "SELECT * FROM capital_stock")))
     end
     exposure = CountryMapping.locate_exposure(exposure)
-    factor = constant_usd_factors(exposure)
-    gni = Dict((row.country_code, row.year) => row.value * factor[(row.country_code, row.year)]
-               for row in eachrow(exposure)
-               if row.indicator == GNI_PER_CAPITA && !ismissing(row.value) &&
-                  haskey(factor, (row.country_code, row.year)))
     un_codes = CountryMapping.life_table_codes(HazardDataFetch.HAZARD_UNITS_PATH)
     on_map = Dict(zip(un_codes.un_code, un_codes.code))
     rows.code = [get(on_map, code, code) for code in rows.code]
     life_years = discounted_life_years(rows, DISCOUNT_RATE)
+    country_years = [(String(row.country_code), Int(row.year)) for row in eachrow(damage)]
 
-    country_years = [(String(row.ISO), Int(row."Start Year")) for row in eachrow(damage)]
-    filled = [!(code in NOT_VALUED) && !(haskey(gni, (code, year)) && haskey(life_years, (code, year)))
-              for (code, year) in country_years]
-    lacking = unique(first.(country_years[filled]))
+    # Constant 2021 US$ (World Bank), then constant 2021 international $ (PWT)
+    bases = map((("", constant_usd_factors(exposure)), ("_ppp", ppp_factors(capital)))) do (suffix, factor)
+        gni = Dict((row.country_code, row.year) => row.value * factor[(row.country_code, row.year)]
+                   for row in eachrow(exposure)
+                   if row.indicator == GNI_PER_CAPITA && !ismissing(row.value) &&
+                      haskey(factor, (row.country_code, row.year)))
+        filled = [!(code in NOT_VALUED) && !(haskey(gni, (code, year)) && haskey(life_years, (code, year)))
+                  for (code, year) in country_years]
+        (suffix = suffix, factor = factor, gni = gni, filled = filled)
+    end
+    lacking = unique(first.(country_years[reduce(.|, (b.filled for b in bases))]))
     neighbours = isempty(lacking) ? Dict{String, NamedTuple}() :
         HazardDataFetch.map_neighbours(lacking)
 
     valued = copy(damage)
-    valued.total_damage = Union{Missing, Float64}[d * 1000 * get(factor, key, missing)
-                                                  for (d, key) in zip(damage.total_damage, country_years)]
-    valued.vsl = map(country_years) do (code, year)
-        code in NOT_VALUED && return missing
-        income = CountryMapping.fill_from_map(gni, code, year, neighbours)
-        years = CountryMapping.fill_from_map(life_years, code, year, neighbours)
-        return years * income
+    for (suffix, factor, gni, filled) in bases
+        column(name) = name * suffix
+        valued[!, column("total_damage")] = Union{Missing, Float64}[d * 1000 * get(factor, key, missing)
+            for (d, key) in zip(damage.total_damage, country_years)]
+        vsl = map(country_years) do (code, year)
+            code in NOT_VALUED && return missing
+            income = CountryMapping.fill_from_map(gni, code, year, neighbours)
+            years = CountryMapping.fill_from_map(life_years, code, year, neighbours)
+            return years * income
+        end
+        valued[!, column("vsl")] = vsl
+        valued[!, column("deaths_value")] = valued.total_deaths .* vsl
+        valued[!, column("injuries_value")] = valued.total_injured .* INJURY_SHARE .* vsl
+        valued[!, column("total_damage_monetized")] = valued[!, column("total_damage")] .+
+            valued[!, column("deaths_value")] .+ valued[!, column("injuries_value")]
+        logmsg("Valued $(nrow(valued)) rows$(isempty(suffix) ? "" : " in PPP"); " *
+               "$(count(ismissing, valued[!, column("total_damage")])) have no conversion " *
+               "for their damage; $(count(filled)) rows take neighbouring countries' GNI " *
+               "per capita or life table, $(count(ismissing, vsl)) are not valued.")
     end
-    valued.deaths_value = valued.total_deaths .* valued.vsl
-    valued.injuries_value = valued.total_injured .* INJURY_SHARE .* valued.vsl
-    valued.total_damage_monetized =
-        valued.total_damage .+ valued.deaths_value .+ valued.injuries_value
-    logmsg("Valued $(nrow(valued)) rows; $(count(ismissing, valued.total_damage)) have no " *
-           "World Bank conversion for their damage; $(count(filled)) rows take " *
-           "neighbouring countries' GNI per capita or life table, " *
-           "$(count(ismissing, valued.vsl)) are not valued.")
     return valued
 end
 
@@ -289,20 +343,20 @@ row with no records and 0 deaths, injured, affected, homeless and damage. Rows
 of events located in a country before it came into being are kept as they are.
 """
 function balance_damage(damage::DataFrame, countries::AbstractVector{<:AbstractString})
-    types = sort!(unique(damage."Disaster Type"))
-    present = Set(zip(damage.ISO, damage."Disaster Type", damage."Start Year"))
+    types = sort!(unique(damage.event_type))
+    present = Set(zip(damage.country_code, damage.event_type, damage.year))
     added = [(c, t, y) for c in countries
              for y in max(START_YEAR, get(CountryMapping.COUNTRY_START_YEAR, c, START_YEAR)):END_YEAR
              for t in types if !((c, t, y) in present)]
-    none = DataFrame("ISO" => String[a[1] for a in added],
-                     "Disaster Type" => String[a[2] for a in added],
-                     "Start Year" => Int[a[3] for a in added])
+    none = DataFrame(country_code = String[a[1] for a in added],
+                     event_type = String[a[2] for a in added],
+                     year = Int[a[3] for a in added])
     none.iso_emdat = fill(missing, nrow(none))
     none.record_count = zeros(Int, nrow(none))
     for col in ("total_deaths", "total_injured", "total_affected", "total_homeless", "total_damage")
         none[!, col] = zeros(nrow(none))
     end
-    return sort!(vcat(damage, none; cols = :setequal), ["ISO", "Start Year", "Disaster Type"])
+    return sort!(vcat(damage, none; cols = :setequal), [:country_code, :year, :event_type])
 end
 
 """
@@ -356,11 +410,13 @@ function transform_data(table::String)
             DatabaseAccess.update_metadata!(con, "damage_country_event_year",
                 START_YEAR, END_YEAR,
                 "Derived from the raw tables damage, population_by_age, " *
-                "life_expectancy_by_age and exposure. Every country of the map, disaster " *
+                "life_expectancy_by_age, exposure and capital_stock. Every country of the map, disaster " *
                 "type and year from 1980, or from the year the country came into being; " *
-                "where EM-DAT has no record, the losses are 0. " *
-                MONEY_NOTE * " Sources: " * DAMAGE_SOURCE *
-                "; " * WPP_SOURCE * "; " * EXPOSURE_SOURCE)
+                "where EM-DAT has no record, the losses are 0. Disaster types are the " *
+                "hazard event types, with Extreme temperature and Mass movement (wet) " *
+                "split by EM-DAT subtype. " *
+                MONEY_NOTE * " " * PPP_NOTE * " Sources: " * DAMAGE_SOURCE *
+                "; " * WPP_SOURCE * "; " * EXPOSURE_SOURCE * "; " * CAPITAL_STOCK_SOURCE)
         end
     elseif table == "exposure"
         # Process the "exposure" table, countries only, with codes aligned
@@ -374,27 +430,38 @@ function transform_data(table::String)
             "src/DataTransform/exposure_country_year.prql";
             tables = Dict("exposure_located" => located))
         nrow(E_processed) > 0 || error("The exposure PRQL step returned no rows; nothing written.")
-        # Money values in constant 2015 US$: the World Bank's GDP is already,
-        # GNI per capita is converted as the World Bank converts its GDP, and
-        # the capital stock takes PWT's ratio of capital to GDP times that GDP
-        factor = constant_usd_factors(located)
-        E_processed.gni_per_capita = Union{Missing, Float64}[
-            v * get(factor, (c, y), missing) for (v, c, y) in
-            zip(E_processed.gni_per_capita_current_usd, E_processed.country_code, E_processed.year)]
-        gdp = Dict((row.country_code, row.year) => row.gdp
-                   for row in eachrow(E_processed) if !ismissing(row.gdp))
+        # Money values in constant 2021 US$: the World Bank's GDP in constant
+        # 2015 US$ turned into 2021 dollars, GNI per capita converted as the
+        # World Bank converts its GDP, and the capital stock PWT's ratio of
+        # capital to GDP times that GDP.
+        # The same in constant 2021 international $ (PPP), converted from
+        # current US$ with the Penn World Table
+        factor, ppp = constant_usd_factors(located), ppp_factors(capital)
+        E_processed.gdp = E_processed.gdp .* usd_rebase(located)
+        to_base(values, f) = Union{Missing, Float64}[v * get(f, (c, y), missing)
+            for (v, c, y) in zip(values, E_processed.country_code, E_processed.year)]
+        E_processed.gni_per_capita = to_base(E_processed.gni_per_capita_current_usd, factor)
+        E_processed.gdp_ppp = to_base(E_processed.gdp_current_usd, ppp)
+        E_processed.gni_per_capita_ppp = to_base(E_processed.gni_per_capita_current_usd, ppp)
+        by_country_year(col) = Dict((row.country_code, row.year) => row[col]
+                                    for row in eachrow(E_processed) if !ismissing(row[col]))
+        gdp, gdp_ppp = by_country_year(:gdp), by_country_year(:gdp_ppp)
         E_processed = leftjoin(E_processed, capital_stock_country_year(capital, gdp),
                                on = [:country_code, :year])
+        E_processed = leftjoin(E_processed,
+            rename(capital_stock_country_year(capital, gdp_ppp),
+                   :capital_stock => :capital_stock_ppp, :structures => :structures_ppp),
+            on = [:country_code, :year])
         E_processed = sort!(select(E_processed, :country_code, :year, :population_total,
             :surface_area_sq_km, :population_density, :gdp, :gdp_growth_annual_percent,
-            :gni_per_capita, :gni_per_capita_ppp_usd, :capital_stock, :structures),
-            [:country_code, :year])
+            :gni_per_capita, :capital_stock, :structures, :gdp_ppp, :gni_per_capita_ppp,
+            :capital_stock_ppp, :structures_ppp), [:country_code, :year])
         DatabaseAccess.with_connection(DB_PATH_PROCESSED) do con
             DatabaseAccess.write_duckdb_table!(E_processed, con, "exposure_country_year")
             DatabaseAccess.update_metadata!(con, "exposure_country_year",
                 START_YEAR, END_YEAR, "Derived from the raw tables exposure and capital_stock. " *
-                MONEY_NOTE * " GNI per capita, PPP, in current international \$. " *
-                "Sources: " * EXPOSURE_SOURCE * "; " * CAPITAL_STOCK_SOURCE)
+                MONEY_NOTE * " " * PPP_NOTE * " Sources: " * EXPOSURE_SOURCE * "; " *
+                CAPITAL_STOCK_SOURCE)
         end
     elseif table == "hazard"
         # Process the national hazard values of the raw database (see

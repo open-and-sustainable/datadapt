@@ -5,8 +5,8 @@ derive {
   population_density = s"CASE WHEN indicator = 'EN.POP.DNST' THEN value ELSE NULL END",
   gdp = s"CASE WHEN indicator = 'NY.GDP.MKTP.KD' THEN value ELSE NULL END",
   gdp_growth_annual_percent = s"CASE WHEN indicator = 'NY.GDP.MKTP.KD.ZG' THEN value ELSE NULL END",
-  gni_per_capita_current_usd = s"CASE WHEN indicator = 'NY.GNP.PCAP.CD' THEN value ELSE NULL END",
-  gni_per_capita_ppp_usd = s"CASE WHEN indicator = 'NY.GNP.PCAP.PP.CD' THEN value ELSE NULL END"
+  gdp_current_usd = s"CASE WHEN indicator = 'NY.GDP.MKTP.CD' THEN value ELSE NULL END",
+  gni_per_capita_current_usd = s"CASE WHEN indicator = 'NY.GNP.PCAP.CD' THEN value ELSE NULL END"
 }
 group {country_code, year} (
   aggregate {
@@ -15,7 +15,7 @@ group {country_code, year} (
     population_density = max population_density,
     gdp = max gdp,
     gdp_growth_annual_percent = max gdp_growth_annual_percent,
-    gni_per_capita_current_usd = max gni_per_capita_current_usd,
-    gni_per_capita_ppp_usd = max gni_per_capita_ppp_usd
+    gdp_current_usd = max gdp_current_usd,
+    gni_per_capita_current_usd = max gni_per_capita_current_usd
   }
 )

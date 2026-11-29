@@ -4,13 +4,26 @@ derive {
   total_injured_double = s"CAST(\"No. Injured\" as DOUBLE)",
   total_affected_double = s"CAST(\"No. Affected\" as DOUBLE)",
   total_homeless_double = s"CAST(\"No. Homeless\" as DOUBLE)",
-  total_damage_double = s"CAST(\"Total Damage ('000 US$)\" as DOUBLE)"
+  total_damage_double = s"CAST(\"Total Damage ('000 US$)\" as DOUBLE)",
+  # The hazard event types: the EM-DAT subtypes split extreme temperature and
+  # wet mass movements as hazard does, and the other types are those of EM-DAT
+  event_type = case [
+    `Disaster Subtype` == "Heat wave" => "Extreme temperature (heat)",
+    `Disaster Subtype` == "Cold wave" => "Extreme temperature (cold)",
+    `Disaster Subtype` == "Severe winter conditions" => "Extreme temperature (cold)",
+    `Disaster Subtype` == "Avalanche (wet)" => "Mass movement (wet, avalanche)",
+    `Disaster Subtype` == "Landslide (wet)" => "Mass movement (wet, landslide)",
+    `Disaster Subtype` == "Mudslide" => "Mass movement (wet, landslide)",
+    `Disaster Subtype` == "Rockfall (wet)" => "Mass movement (wet, landslide)",
+    `Disaster Subtype` == "Sudden Subsidence (wet)" => "Mass movement (wet, landslide)",
+    true => `Disaster Type`
+  ]
 }
-group {ISO, `Disaster Type`, `Start Year`} (
+group {ISO, event_type, `Start Year`} (
   aggregate {
     # chr(59) is ";": the apostrophe in "Total Damage ('000 US$)" would make
     # DuckDB split the query at a literal semicolon
-    iso_emdat = s"string_agg(DISTINCT ISO_EMDAT, chr(59) ORDER BY ISO_EMDAT)",
+    iso_emdat = s"string_agg(DISTINCT {ISO_EMDAT}, chr(59) ORDER BY {ISO_EMDAT})",
     record_count = count this,
     total_deaths = sum total_deaths_double,
     total_injured = sum total_injured_double,
@@ -19,3 +32,5 @@ group {ISO, `Disaster Type`, `Start Year`} (
     total_damage = sum total_damage_double
   }
 )
+select {country_code = ISO, event_type, year = `Start Year`, iso_emdat, record_count,
+        total_deaths, total_injured, total_affected, total_homeless, total_damage}

@@ -11,10 +11,10 @@ export fetch_exposure_data
 const PWT_DOI = "doi:10.34894/FABVLR"
 const PWT_MAIN_FILE = "pwt110.xlsx"
 const PWT_DETAIL_FILE = "pwt110_capital_detail.xlsx"
-# The capital stock and the GDP at current PPPs and their price levels, from
-# the main file, and the current-cost net capital stock of each asset, from
-# the capital detail file
-const PWT_MAIN_COLUMNS = ["cn", "pl_n", "cgdpo", "pl_gdpo"]
+# The capital stock and the GDP at current PPPs and their price levels, and
+# the real GDP at constant 2021 national prices, from the main file, and the
+# current-cost net capital stock of each asset, from the capital detail file
+const PWT_MAIN_COLUMNS = ["cn", "pl_n", "cgdpo", "pl_gdpo", "rgdpna"]
 const PWT_ASSET_COLUMNS = ["Nc_Struc", "Nc_Mach", "Nc_TraEq", "Nc_Other"]
 
 """
@@ -48,7 +48,7 @@ end
 
 One row per country and year of the PWT main file, from `start_year` to
 `end_year`, with its values as published: `countrycode`, `year`, `cn`,
-`pl_n`, `cgdpo` and `pl_gdpo` from the main file, and `Nc_Struc`, `Nc_Mach`, `Nc_TraEq` and `Nc_Other`
+`pl_n`, `cgdpo`, `pl_gdpo` and `rgdpna` from the main file, and `Nc_Struc`, `Nc_Mach`, `Nc_TraEq` and `Nc_Other`
 from the capital detail file, missing where that file has no row.
 """
 function read_pwt(main_path::String, detail_path::String, start_year::Int, end_year::Int)

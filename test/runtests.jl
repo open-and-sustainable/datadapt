@@ -748,13 +748,15 @@ end
             country = ["United States", "United States", "United States", "Anguilla"],
             year = [1979, 1980, 2023, 1980], cn = [1.0, 2.0, 3.0, missing],
             pl_n = [0.5, 0.25, 1.5, missing], cgdpo = [1.0, 1.0, 1.0, 1.0],
-            pl_gdpo = [1.0, 0.5, missing, 1.0], rgdpe = [9.0, 9.0, 9.0, 9.0]); sheetname = "Data")
+            pl_gdpo = [1.0, 0.5, missing, 1.0], rgdpna = [7.0, 8.0, 9.0, missing],
+            rgdpe = [9.0, 9.0, 9.0, 9.0]); sheetname = "Data")
         DatAdapt.ExposureDataFetch.XLSX.writetable(detail, DataFrame(countrycode = ["USA", "USA"], year = [1980, 2023],
             Nc_Struc = [6.0, 8.0], Nc_Mach = [1.0, 1.0], Nc_TraEq = [1.0, 1.0],
             Nc_Other = [0.0, missing], Np_Struc = [9.0, 9.0]); sheetname = "Data")
         df = DatAdapt.ExposureDataFetch.read_pwt(main, detail, 1980, 2025)
-        @test names(df) == ["countrycode", "year", "cn", "pl_n", "cgdpo", "pl_gdpo",
+        @test names(df) == ["countrycode", "year", "cn", "pl_n", "cgdpo", "pl_gdpo", "rgdpna",
                             "Nc_Struc", "Nc_Mach", "Nc_TraEq", "Nc_Other"]
+        @test isequal(df.rgdpna, [missing, 8.0, 9.0])
         @test df.countrycode == ["AIA", "USA", "USA"] && df.year == [1980, 1980, 2023]
         @test isequal(df.cn, [missing, 2.0, 3.0]) && isequal(df.Nc_Struc, [missing, 6.0, 8.0])
         @test isequal(df.pl_gdpo, [1.0, 0.5, missing])
@@ -780,32 +782,70 @@ end
         @test k.structures ≈ [3e6 * 6 / 8, 3e6 * 8 / 12]
     end
 
-    @testset "World Bank conversion to constant 2015 US dollars" begin
-        located = DataFrame(country_code = ["USA", "USA", "NOR", "NOR", "TWN", "VEN", "VEN"],
-                            year = [2000, 2000, 2000, 2000, 2000, 2020, 2020],
+    @testset "World Bank conversion to constant 2021 US dollars" begin
+        located = DataFrame(country_code = ["USA", "USA", "NOR", "NOR", "TWN", "VEN", "VEN", "USA", "USA"],
+                            year = [2000, 2000, 2000, 2000, 2000, 2020, 2020, 2021, 2021],
                             indicator = ["NY.GDP.MKTP.CD", "NY.GDP.MKTP.KD", "NY.GDP.MKTP.CD",
                                          "NY.GDP.MKTP.KD", "NY.GDP.MKTP.CD", "NY.GDP.MKTP.CD",
-                                         "NY.GDP.MKTP.KD"],
-                            value = [10.0, 15.0, 8.0, 6.0, 4.0, 2.0, missing])
+                                         "NY.GDP.MKTP.KD", "NY.GDP.MKTP.CD", "NY.GDP.MKTP.KD"],
+                            value = [10.0, 15.0, 8.0, 6.0, 4.0, 2.0, missing, 20.0, 16.0])
+        # US prices rose by 20 / 16 from 2015 to 2021
+        @test DatAdapt.usd_rebase(located) == 1.25
         f = DatAdapt.constant_usd_factors(located)
-        # Constant over current GDP, only where both are there
-        @test f == Dict(("USA", 2000) => 1.5, ("NOR", 2000) => 0.75)
+        # Constant 2015 over current GDP, in 2021 dollars, only where both are there
+        @test f == Dict(("USA", 2000) => 1.875, ("NOR", 2000) => 0.9375, ("USA", 2021) => 1.0)
+    end
+
+    @testset "PWT conversion to constant 2021 PPP dollars" begin
+        raw = DataFrame(countrycode = ["USA", "IND", "NOR", "AIA"], year = [2021, 2021, 1980, 1980],
+                        rgdpna = [10.0, 12.0, 6.0, missing], cgdpo = [10.0, 12.0, 4.0, 1.0],
+                        pl_gdpo = [1.0, 0.25, 0.5, 1.0])
+        f = DatAdapt.ppp_factors(raw)
+        # Real GDP at 2021 PPPs over GDP at current prices and exchange rates,
+        # only where PWT has all three
+        @test f == Dict(("USA", 2021) => 1.0, ("IND", 2021) => 4.0, ("NOR", 1980) => 3.0)
+    end
+
+    @testset "damage takes the hazard event types" begin
+        subtypes = ["Heat wave", "Cold wave", "Severe winter conditions", "Avalanche (wet)",
+                    "Landslide (wet)", "Mudslide", "Rockfall (wet)", "Sudden Subsidence (wet)",
+                    "Riverine flood", "Flash flood", "Glacial lake outburst flood"]
+        types = ["Extreme temperature", "Extreme temperature", "Extreme temperature",
+                 "Mass movement (wet)", "Mass movement (wet)", "Mass movement (wet)",
+                 "Mass movement (wet)", "Mass movement (wet)", "Flood", "Flood",
+                 "Glacial lake outburst flood"]
+        n = length(subtypes)
+        none() = Vector{Union{Missing, Float64}}(missing, n)
+        located = DataFrame("ISO" => fill("NPL", n), "ISO_EMDAT" => fill("NPL", n),
+                            "Start Year" => fill(2000, n), "Disaster Type" => types,
+                            "Disaster Subtype" => subtypes, "Total Deaths" => fill(1, n),
+                            "No. Injured" => none(), "No. Affected" => none(),
+                            "No. Homeless" => none(), "Total Damage ('000 US\$)" => none())
+        out = DatAdapt.DatabaseAccess.executePRQL(joinpath(mktempdir(), "t.duckdb"),
+            "src/DataTransform/damage_country_event_year.prql";
+            tables = Dict("damage_located" => located))
+        counts = Dict(zip(out.event_type, out.record_count))
+        @test counts == Dict("Extreme temperature (heat)" => 1, "Extreme temperature (cold)" => 2,
+                             "Mass movement (wet, avalanche)" => 1,
+                             "Mass movement (wet, landslide)" => 4, "Flood" => 2,
+                             "Glacial lake outburst flood" => 1)
+        @test names(out)[1:3] == ["country_code", "event_type", "year"]
     end
 
     @testset "damage panel from the year a country came into being" begin
-        damage = DataFrame("ISO" => ["SSD", "NOR"], "Disaster Type" => ["Flood", "Storm"],
-                           "Start Year" => [2008, 1990], "iso_emdat" => ["SSD", "NOR"],
+        damage = DataFrame("country_code" => ["SSD", "NOR"], "event_type" => ["Flood", "Storm"],
+                           "year" => [2008, 1990], "iso_emdat" => ["SSD", "NOR"],
                            "record_count" => [1, 2], "total_deaths" => [5.0, 1.0],
                            "total_injured" => [0.0, 0.0], "total_affected" => [10.0, 0.0],
                            "total_homeless" => [0.0, 0.0], "total_damage" => [0.0, 3.0])
         b = DatAdapt.balance_damage(damage, ["NOR", "SSD"])
-        row(iso, year, type) = b[(b.ISO .== iso) .& (b."Start Year" .== year) .&
-                                 (b."Disaster Type" .== type), :]
+        row(iso, year, type) = b[(b.country_code .== iso) .& (b.year .== year) .&
+                                 (b.event_type .== type), :]
         # Norway in every year from 1980, South Sudan from 2011, both with
         # the two types, and South Sudan's record of 2008
         @test nrow(b) == 2 * (46 + 15) + 1
         @test nrow(row("SSD", 2008, "Flood")) == 1 && only(row("SSD", 2008, "Flood").total_deaths) == 5.0
-        @test !any((b.ISO .== "SSD") .& (b."Start Year" .< 2011) .& (b."Disaster Type" .== "Storm"))
+        @test !any((b.country_code .== "SSD") .& (b.year .< 2011) .& (b.event_type .== "Storm"))
         # No record is no loss
         none = row("NOR", 1990, "Flood")
         @test none.record_count == [0] && none.total_deaths == [0.0] && none.total_damage == [0.0]

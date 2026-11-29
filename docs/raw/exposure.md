@@ -58,12 +58,13 @@ One row per country and year of the PWT main file, 1980–2023, with PWT's value
 | `pl_n` | Price level of the capital stock, the price level of the USA in 2021 = 1 (main file) |
 | `cgdpo` | Output-side real GDP at current PPPs, millions of 2021 US$ (main file) |
 | `pl_gdpo` | Price level of `cgdpo` (PPP over exchange rate), the price level of the USA's in 2021 = 1 (main file) |
+| `rgdpna` | Real GDP at constant 2021 national prices, millions of 2021 US$ (main file) |
 | `Nc_Struc` | Current-cost net capital stock of residential and non-residential structures, millions of national currency (capital detail file) |
 | `Nc_Mach` | The same, of machinery and (non-transport) equipment |
 | `Nc_TraEq` | The same, of transport equipment |
 | `Nc_Other` | The same, of other assets |
 
-The values are NULL where PWT has none. 180 countries have them: 156 from 1980, Yemen from 1989, and the successors of the Soviet Union, Yugoslavia and Czechoslovakia from 1990 (7,681 rows). Curaçao, Guyana, Somalia, South Sudan and Sint Maarten have none. The GDP is in 7,823 rows, and in every row with a capital stock.
+The values are NULL where PWT has none. 180 countries have them: 156 from 1980, Yemen from 1989, and the successors of the Soviet Union, Yugoslavia and Czechoslovakia from 1990 (7,681 rows). Curaçao, Guyana, Somalia, South Sudan and Sint Maarten have none. The GDP, at current PPPs and at constant national prices, is in 7,823 rows of 185 countries, and in every row with a capital stock.
 
 ## How to reproduce the table `capital_stock`
 
