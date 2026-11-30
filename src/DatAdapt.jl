@@ -254,6 +254,92 @@ function discounted_life_years(rows::DataFrame, r::Real)
 end
 
 """
+    read_life_years() -> Dict{Tuple{String, Int}, Float64}
+
+The discounted life years of a death (`discounted_life_years` at
+DISCOUNT_RATE) in each country and year of the raw UN tables
+population_by_age and life_expectancy_by_age, under the codes of the country
+map.
+"""
+function read_life_years()
+    rows = DatabaseAccess.with_connection(DB_PATH_RAW; readonly = true) do con
+        DataFrame(DBInterface.execute(con, """
+            SELECT p.ISO3_code AS code, p.Time AS year, p.PopTotal AS pop, l.ex AS ex
+            FROM population_by_age p
+            JOIN life_expectancy_by_age l USING (ISO3_code, Time, AgeGrpStart)"""))
+    end
+    un_codes = CountryMapping.life_table_codes(HazardDataFetch.HAZARD_UNITS_PATH)
+    on_map = Dict(zip(un_codes.un_code, un_codes.code))
+    rows.code = [get(on_map, code, code) for code in rows.code]
+    return discounted_life_years(rows, DISCOUNT_RATE)
+end
+
+"""
+    money_bases(exposure, capital) -> Vector{NamedTuple}
+
+The two bases of the processed money values, each as (`suffix`, `factor`,
+`gni`): constant 2021 US\$ (suffix "", `constant_usd_factors` of the located
+exposure table `exposure`) and constant 2021 international \$ (suffix "_ppp",
+`ppp_factors` of the raw table `capital_stock`), with `gni` the GNI per capita
+of each country and year of `exposure` converted with `factor`.
+"""
+function money_bases(exposure::DataFrame, capital::DataFrame)
+    return map((("", constant_usd_factors(exposure)), ("_ppp", ppp_factors(capital)))) do (suffix, factor)
+        gni = Dict((row.country_code, row.year) => row.value * factor[(row.country_code, row.year)]
+                   for row in eachrow(exposure)
+                   if row.indicator == GNI_PER_CAPITA && !ismissing(row.value) &&
+                      haskey(factor, (row.country_code, row.year)))
+        (suffix = suffix, factor = factor, gni = gni)
+    end
+end
+
+# Whether the value of a death in a country and year takes neighbouring
+# countries' GNI per capita or life table
+borrows_vsl(gni::AbstractDict, life_years::AbstractDict, code::AbstractString, year::Integer) =
+    !(code in NOT_VALUED) && !(haskey(gni, (code, year)) && haskey(life_years, (code, year)))
+
+"""
+    vsl_of(gni, life_years, code, year, neighbours) -> Union{Missing, Float64}
+
+The value of one death in the country and year: its discounted life years
+times its GNI per capita, each the average of its land neighbours', or the
+nearest country's for an island, where it has none
+(`CountryMapping.fill_from_map`). Missing for the countries in NOT_VALUED.
+"""
+function vsl_of(gni::AbstractDict, life_years::AbstractDict, code::AbstractString,
+                year::Integer, neighbours::AbstractDict)
+    code in NOT_VALUED && return missing
+    return CountryMapping.fill_from_map(life_years, code, year, neighbours) *
+           CountryMapping.fill_from_map(gni, code, year, neighbours)
+end
+
+# Whether a money value of a country and year is to be filled per person from
+# neighbouring countries
+borrows_per_capita(total, population, code::AbstractString) =
+    ismissing(total) && !ismissing(population) && !(code in NOT_VALUED)
+
+"""
+    fill_per_capita(totals, population, country_years, neighbours) -> Vector{Union{Missing, Float64}}
+
+`totals`, a money value of each (country, year) of `country_years`, with its
+gaps filled per person: a country and year without a value takes its
+population times the average value per person its land neighbours have in that
+year, or the nearest country's for an island (`CountryMapping.fill_from_map`),
+so a small country does not take the totals of large ones. Missing where the
+population is, and for the countries in NOT_VALUED.
+"""
+function fill_per_capita(totals::AbstractVector, population::AbstractVector,
+                         country_years::AbstractVector, neighbours::AbstractDict)
+    per_capita = Dict(key => t / p for (t, p, key) in zip(totals, population, country_years)
+                      if !ismissing(t) && !ismissing(p) && p > 0)
+    return Union{Missing, Float64}[
+        borrows_per_capita(t, p, code) ?
+            p * CountryMapping.fill_from_map(per_capita, code, year, neighbours) :
+            (ismissing(t) ? missing : Float64(t))
+        for (t, p, (code, year)) in zip(totals, population, country_years)]
+end
+
+"""
     value_damage(damage) -> DataFrame
 
 Put the money values of the processed damage table in constant 2021 US\$,
@@ -279,47 +365,29 @@ the average of its land neighbours, or the nearest country's for an island
 countries in NOT_VALUED.
 """
 function value_damage(damage::DataFrame)
-    exposure, rows, capital = DatabaseAccess.with_connection(DB_PATH_RAW; readonly = true) do con
+    exposure, capital = DatabaseAccess.with_connection(DB_PATH_RAW; readonly = true) do con
         (DataFrame(DBInterface.execute(con, "SELECT * FROM exposure WHERE indicator IN " *
              "('$GNI_PER_CAPITA', '$GDP_CURRENT', '$GDP_CONSTANT')")),
-         DataFrame(DBInterface.execute(con, """
-             SELECT p.ISO3_code AS code, p.Time AS year, p.PopTotal AS pop, l.ex AS ex
-             FROM population_by_age p
-             JOIN life_expectancy_by_age l USING (ISO3_code, Time, AgeGrpStart)""")),
          DataFrame(DBInterface.execute(con, "SELECT * FROM capital_stock")))
     end
     exposure = CountryMapping.locate_exposure(exposure)
-    un_codes = CountryMapping.life_table_codes(HazardDataFetch.HAZARD_UNITS_PATH)
-    on_map = Dict(zip(un_codes.un_code, un_codes.code))
-    rows.code = [get(on_map, code, code) for code in rows.code]
-    life_years = discounted_life_years(rows, DISCOUNT_RATE)
+    life_years = read_life_years()
     country_years = [(String(row.country_code), Int(row.year)) for row in eachrow(damage)]
 
     # Constant 2021 US$ (World Bank), then constant 2021 international $ (PWT)
-    bases = map((("", constant_usd_factors(exposure)), ("_ppp", ppp_factors(capital)))) do (suffix, factor)
-        gni = Dict((row.country_code, row.year) => row.value * factor[(row.country_code, row.year)]
-                   for row in eachrow(exposure)
-                   if row.indicator == GNI_PER_CAPITA && !ismissing(row.value) &&
-                      haskey(factor, (row.country_code, row.year)))
-        filled = [!(code in NOT_VALUED) && !(haskey(gni, (code, year)) && haskey(life_years, (code, year)))
-                  for (code, year) in country_years]
-        (suffix = suffix, factor = factor, gni = gni, filled = filled)
-    end
-    lacking = unique(first.(country_years[reduce(.|, (b.filled for b in bases))]))
+    bases = money_bases(exposure, capital)
+    borrowed = [[borrows_vsl(b.gni, life_years, code, year) for (code, year) in country_years]
+                for b in bases]
+    lacking = unique(first.(country_years[reduce(.|, borrowed)]))
     neighbours = isempty(lacking) ? Dict{String, NamedTuple}() :
         HazardDataFetch.map_neighbours(lacking)
 
     valued = copy(damage)
-    for (suffix, factor, gni, filled) in bases
+    for ((suffix, factor, gni), filled) in zip(bases, borrowed)
         column(name) = name * suffix
         valued[!, column("total_damage")] = Union{Missing, Float64}[d * 1000 * get(factor, key, missing)
             for (d, key) in zip(damage.total_damage, country_years)]
-        vsl = map(country_years) do (code, year)
-            code in NOT_VALUED && return missing
-            income = CountryMapping.fill_from_map(gni, code, year, neighbours)
-            years = CountryMapping.fill_from_map(life_years, code, year, neighbours)
-            return years * income
-        end
+        vsl = [vsl_of(gni, life_years, code, year, neighbours) for (code, year) in country_years]
         valued[!, column("vsl")] = vsl
         valued[!, column("deaths_value")] = valued.total_deaths .* vsl
         valued[!, column("injuries_value")] = valued.total_injured .* INJURY_SHARE .* vsl
@@ -436,7 +504,8 @@ function transform_data(table::String)
         # capital to GDP times that GDP.
         # The same in constant 2021 international $ (PPP), converted from
         # current US$ with the Penn World Table
-        factor, ppp = constant_usd_factors(located), ppp_factors(capital)
+        bases = money_bases(located, capital)
+        factor, ppp = bases[1].factor, bases[2].factor
         E_processed.gdp = E_processed.gdp .* usd_rebase(located)
         to_base(values, f) = Union{Missing, Float64}[v * get(f, (c, y), missing)
             for (v, c, y) in zip(values, E_processed.country_code, E_processed.year)]
@@ -452,16 +521,54 @@ function transform_data(table::String)
             rename(capital_stock_country_year(capital, gdp_ppp),
                    :capital_stock => :capital_stock_ppp, :structures => :structures_ppp),
             on = [:country_code, :year])
+        # A country and year without a capital stock takes its neighbours'
+        # per person, times its own population. The population is valued
+        # as the deaths of the damage table, each person at the value of a
+        # statistical life, and the exposure is the capital stock and the
+        # population's value together
+        life_years = read_life_years()
+        country_years = [(String(c), Int(y)) for (c, y) in zip(E_processed.country_code, E_processed.year)]
+        pop = E_processed.population_total
+        stocks = [col * b.suffix for b in bases for col in ("capital_stock", "structures")]
+        lacking = unique(code for (i, (code, year)) in enumerate(country_years)
+                         if any(borrows_vsl(b.gni, life_years, code, year) for b in bases) ||
+                            any(borrows_per_capita(E_processed[i, col], pop[i], code) for col in stocks))
+        neighbours = isempty(lacking) ? Dict{String, NamedTuple}() :
+            HazardDataFetch.map_neighbours(lacking)
+        for (suffix, _, gni) in bases
+            column(name) = name * suffix
+            own = count(!ismissing, E_processed[!, column("capital_stock")])
+            for col in ("capital_stock", "structures")
+                E_processed[!, column(col)] = fill_per_capita(E_processed[!, column(col)], pop,
+                                                              country_years, neighbours)
+            end
+            E_processed[!, column("population_value")] = pop .*
+                [vsl_of(gni, life_years, code, year, neighbours) for (code, year) in country_years]
+            E_processed[!, column("exposure_value")] = E_processed[!, column("capital_stock")] .+
+                E_processed[!, column("population_value")]
+            logmsg("Exposure$(isempty(suffix) ? "" : " in PPP"): " *
+                   "$(count(!ismissing, E_processed[!, column("capital_stock")]) - own) " *
+                   "country-years take their capital stock per person from neighbouring " *
+                   "countries; $(count(!ismissing, E_processed[!, column("population_value")])) " *
+                   "have a population value and $(count(!ismissing, E_processed[!, column("exposure_value")])) " *
+                   "an exposure value.")
+        end
         E_processed = sort!(select(E_processed, :country_code, :year, :population_total,
             :surface_area_sq_km, :population_density, :gdp, :gdp_growth_annual_percent,
-            :gni_per_capita, :capital_stock, :structures, :gdp_ppp, :gni_per_capita_ppp,
-            :capital_stock_ppp, :structures_ppp), [:country_code, :year])
+            :gni_per_capita, :capital_stock, :structures, :population_value, :exposure_value,
+            :gdp_ppp, :gni_per_capita_ppp, :capital_stock_ppp, :structures_ppp,
+            :population_value_ppp, :exposure_value_ppp), [:country_code, :year])
         DatabaseAccess.with_connection(DB_PATH_PROCESSED) do con
             DatabaseAccess.write_duckdb_table!(E_processed, con, "exposure_country_year")
             DatabaseAccess.update_metadata!(con, "exposure_country_year",
-                START_YEAR, END_YEAR, "Derived from the raw tables exposure and capital_stock. " *
-                MONEY_NOTE * " " * PPP_NOTE * " Sources: " * EXPOSURE_SOURCE * "; " *
-                CAPITAL_STOCK_SOURCE)
+                START_YEAR, END_YEAR, "Derived from the raw tables exposure, capital_stock, " *
+                "population_by_age and life_expectancy_by_age. A country and year with no " *
+                "capital stock takes the average capital stock per person of its land " *
+                "neighbours, or of the nearest country for an island, times its population. " *
+                "population_value is the population times the value of a statistical life " *
+                "of the damage table, and exposure_value is capital_stock plus " *
+                "population_value. " * MONEY_NOTE * " " * PPP_NOTE * " Sources: " *
+                EXPOSURE_SOURCE * "; " * CAPITAL_STOCK_SOURCE * "; " * WPP_SOURCE)
         end
     elseif table == "hazard"
         # Process the national hazard values of the raw database (see

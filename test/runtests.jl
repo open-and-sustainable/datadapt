@@ -806,6 +806,37 @@ end
         @test f == Dict(("USA", 2021) => 1.0, ("IND", 2021) => 4.0, ("NOR", 1980) => 3.0)
     end
 
+    @testset "capital stock per person from neighbours" begin
+        neighbours = Dict(
+            "XXX" => (touching = Set(["AAA", "BBB"]), by_distance = ["AAA", "BBB", "CCC"]),
+            "TWN" => (touching = Set{String}(), by_distance = ["AAA", "BBB", "CCC"]))
+        keys = [("AAA", 2000), ("BBB", 2000), ("XXX", 2000), ("XXX", 2001), ("TWN", 2000), ("CCC", 2000)]
+        totals = [100.0, 3000.0, missing, missing, missing, missing]
+        population = [10.0, 100.0, 4.0, 4.0, 4.0, missing]
+        filled = DatAdapt.fill_per_capita(totals, population, keys, neighbours)
+        # Own values kept; the neighbours' 10 and 30 per person, averaged, times
+        # its own 4 people, not the average of their totals
+        @test filled[1:3] == [100.0, 3000.0, 80.0]
+        # No neighbour has one that year; Taiwan is not valued; no population
+        @test all(ismissing, filled[4:6])
+    end
+
+    @testset "value of a statistical life" begin
+        neighbours = Dict(
+            "XXX" => (touching = Set(["AAA", "BBB"]), by_distance = ["AAA", "BBB"]))
+        gni = Dict(("AAA", 2000) => 10.0, ("BBB", 2000) => 30.0, ("XXX", 2001) => 5.0)
+        life_years = Dict(("AAA", 2000) => 20.0, ("XXX", 2000) => 25.0, ("AAA", 2001) => 20.0)
+        # Its own life years times its neighbours' GNI per capita
+        @test DatAdapt.vsl_of(gni, life_years, "XXX", 2000, neighbours) == 500.0
+        @test DatAdapt.borrows_vsl(gni, life_years, "XXX", 2000)
+        @test !DatAdapt.borrows_vsl(gni, life_years, "AAA", 2000)
+        # Life years from its neighbours, its own GNI per capita
+        @test DatAdapt.vsl_of(gni, life_years, "XXX", 2001, neighbours) == 100.0
+        @test ismissing(DatAdapt.vsl_of(gni, life_years, "BBB", 2001, neighbours))
+        @test ismissing(DatAdapt.vsl_of(gni, life_years, "TWN", 2000, neighbours))
+        @test !DatAdapt.borrows_vsl(gni, life_years, "TWN", 2000)
+    end
+
     @testset "damage takes the hazard event types" begin
         subtypes = ["Heat wave", "Cold wave", "Severe winter conditions", "Avalanche (wet)",
                     "Landslide (wet)", "Mudslide", "Rockfall (wet)", "Sudden Subsidence (wet)",

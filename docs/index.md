@@ -21,7 +21,7 @@ The data come in two DuckDB databases, distributed separately from the code in t
 
 | Database | Tables | Content |
 |---|---|---|
-| `raw/DatAdapt.duckdb` | [`hazard`](raw/hazard.html), [`population_by_age` and `life_expectancy_by_age`](raw/damage.html#population-and-life-expectancy-by-age) (for damage), [`exposure` and `capital_stock`](raw/exposure.html) | The data as fetched from each source, or for hazard as computed from it |
+| `raw/DatAdapt.duckdb` | [`hazard`](raw/hazard.html), [`population_by_age` and `life_expectancy_by_age`](raw/damage.html#population-and-life-expectancy-by-age) (for damage and exposure), [`exposure` and `capital_stock`](raw/exposure.html) | The data as fetched from each source, or for hazard as computed from it |
 | `processed/DatAdapt.duckdb` | [`hazard_country_year`](processed/hazard.html), [`damage_country_event_year`](processed/damage.html), [`exposure_country_year`](processed/exposure.html) | The raw tables on one country map, in the shape used for analysis |
 
 The raw table `damage` is not included, because EM-DAT's licence does not allow redistributing its records; its [page](raw/damage.html) gives the steps to build it, in the local file `raw/DatAdapt_damage.duckdb`.
