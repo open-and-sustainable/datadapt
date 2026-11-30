@@ -47,7 +47,7 @@ One row per EM-DAT record, with EM-DAT's 47 columns under their EM-DAT names, un
 
 ## Population and life expectancy by age
 
-Two further raw tables, in `DatAdapt-database/raw/DatAdapt.duckdb`, give the population and life expectancy of every country by single year of age, from which the processed damage data value the life years lost to disaster deaths. They come from the UN World Population Prospects 2024 ([population.un.org/wpp](https://population.un.org/wpp/)), for both sexes together: estimates to 2023 and, for 2024 and 2025, the medium-variant projections. Both cover 237 countries and areas, 1980–2025 and ages 0 to 100, 1,101,102 rows each; the UN's regional and other aggregates are left out.
+Two further raw tables, in `DatAdapt-database/raw/DatAdapt.duckdb`, give the population and life expectancy of every country by single year of age, from which the processed damage data value the life years lost to disaster deaths, and the processed exposure data the [value of the population](../processed/exposure.html#step-5-the-value-of-the-capital-stock-and-the-population). They come from the UN World Population Prospects 2024 ([population.un.org/wpp](https://population.un.org/wpp/)), for both sexes together: estimates to 2023 and, for 2024 and 2025, the medium-variant projections. Both cover 237 countries and areas, 1980–2025 and ages 0 to 100, 1,101,102 rows each; the UN's regional and other aggregates are left out.
 
 | Table | Column | Content |
 |---|---|---|
