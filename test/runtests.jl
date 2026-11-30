@@ -716,16 +716,27 @@ end
         DatAdapt.DBInterface.close!(con)
     end
 
-    @testset "PRQL inputs leave no views behind" begin
+    @testset "PRQL leaves the database file as it was" begin
         dir = mktempdir()
         db, prql = joinpath(dir, "t.duckdb"), joinpath(dir, "q.prql")
-        write(prql, "from inputs\nderive {y = x * 2}\n")
+        con = DatAdapt.DuckDB.DB(db)
+        DatAdapt.DBInterface.execute(con, "CREATE TABLE stored AS SELECT 10 AS z")
+        DatAdapt.DBInterface.execute(con, "CHECKPOINT")
+        DatAdapt.DBInterface.close!(con)
+        GC.gc()
+        before = read(db)
+        # A table of the file and an input DataFrame, together
+        write(prql, "from inputs\njoin stored (true)\n" *
+                    "derive {y = inputs.x * 2 + stored.z}\nsort inputs.x\nselect {y}\n")
         out = DatAdapt.DatabaseAccess.executePRQL(db, prql;
             tables = Dict("inputs" => DataFrame(x = [1, 2])))
-        @test out.y == [2, 4]
+        @test out.y == [12, 14]
+        # No views left behind, and the file not rewritten
+        GC.gc()
+        @test read(db) == before
         con = DatAdapt.DuckDB.DB(db)
-        @test isempty(DataFrame(DatAdapt.DBInterface.execute(con,
-            "SELECT table_name FROM information_schema.tables")))
+        @test DataFrame(DatAdapt.DBInterface.execute(con,
+            "SELECT table_name FROM information_schema.tables")).table_name == ["stored"]
         DatAdapt.DBInterface.close!(con)
     end
 
@@ -852,7 +863,9 @@ end
                             "Disaster Subtype" => subtypes, "Total Deaths" => fill(1, n),
                             "No. Injured" => none(), "No. Affected" => none(),
                             "No. Homeless" => none(), "Total Damage ('000 US\$)" => none())
-        out = DatAdapt.DatabaseAccess.executePRQL(joinpath(mktempdir(), "t.duckdb"),
+        db = joinpath(mktempdir(), "t.duckdb")
+        DatAdapt.DBInterface.close!(DatAdapt.DuckDB.DB(db))
+        out = DatAdapt.DatabaseAccess.executePRQL(db,
             "src/DataTransform/damage_country_event_year.prql";
             tables = Dict("damage_located" => located))
         counts = Dict(zip(out.event_type, out.record_count))

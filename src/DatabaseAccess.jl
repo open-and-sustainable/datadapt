@@ -114,43 +114,32 @@ end
 
 # `tables` makes in-memory DataFrames queryable by name alongside the
 # database's own tables, for inputs prepared in Julia before the query runs.
-# DuckDB.jl registers a DataFrame as a view in the database, so the views are
-# dropped again before the connection closes.
+# The query runs in an in-memory database with the file attached read-only,
+# so the file is never rewritten, and the views DuckDB.jl registers the
+# DataFrames as stay in memory.
 function executePRQL(dbpath::String, prqlpath::String;
                      tables::Dict{String,DataFrame} = Dict{String,DataFrame}())::DataFrame
-    # Create a connection to the DuckDB database
-    con = DuckDB.DB(dbpath)
-    registered = String[]
-
+    con = DuckDB.DB()
     try
+        DuckDB.execute(con, "ATTACH " * escape_sql_string(dbpath) * " AS source (READ_ONLY)")
+        DuckDB.execute(con, "SET search_path = 'main,source.main'")
         for (name, df) in tables
             DuckDB.register_data_frame(con, df, name)
-            push!(registered, name)
         end
 
         # Load the PRQL extension
         DuckDB.execute(con, "LOAD 'prql';")
 
-        # Read the PRQL code from the file
+        # Read the PRQL code from the file and run it
         prql_query = read(prqlpath, String)
-        
-        # Execute the PRQL query and capture the result
-        result_df = DataFrame(DuckDB.query(con, prql_query))
-        
-        # Return the resulting DataFrame
-        return result_df
+        return DataFrame(DuckDB.query(con, prql_query))
     catch e
         # Handle any errors that occur during the process
         println("Error during execution: ", e)
         return DataFrame()  # Return an empty DataFrame in case of error
     finally
-        for name in registered
-            DuckDB.unregister_data_frame(con, name)
-        end
-        # Ensure the database connection is closed
         DBInterface.close!(con)
     end
 end
-
 
 end # module DatabaseAccess
