@@ -577,10 +577,19 @@ function transform_data(table::String)
         H_processed = DatabaseAccess.executePRQL(DB_PATH_RAW,
             "src/DataTransform/hazard_country_year.prql")
         nrow(H_processed) > 0 || error("The hazard PRQL step returned no rows; nothing written.")
+        # All hazards together: the severity-weighted area-days of the event
+        # types summed, one row per country and year
+        H_total = sort!(combine(groupby(H_processed, [:country_code, :year]),
+                                :severity_area_days => sum => :severity_area_days),
+                        [:country_code, :year])
         DatabaseAccess.with_connection(DB_PATH_PROCESSED) do con
             DatabaseAccess.write_duckdb_table!(H_processed, con, "hazard_country_year")
             DatabaseAccess.update_metadata!(con, "hazard_country_year",
                 START_YEAR, END_YEAR, "Derived from the raw hazard table. Source: " * hazard_source())
+            DatabaseAccess.write_duckdb_table!(H_total, con, "hazard_total_country_year")
+            DatabaseAccess.update_metadata!(con, "hazard_total_country_year",
+                START_YEAR, END_YEAR, "Derived from the raw hazard table: severity_area_days " *
+                "summed over the event types of each country and year. Source: " * hazard_source())
         end
     else
         println("Table name not recognized. Please provide a valid table name.")

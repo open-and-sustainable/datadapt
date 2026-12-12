@@ -736,6 +736,24 @@ end
 "The Kendall return period, in years, of a day with joint value `c` (manual, Step 4)."
 return_period_years(C::Archimedean, c::Float64) = 1 / (365.25 * (1 - kendall(C, c)))
 
+# The return period of a day at the joint-extreme threshold, about 20 days
+const THRESHOLD_RETURN_PERIOD = 1 / (365.25 * (1 - JOINT_EXTREME_LEVEL))
+
+# Return periods are capped here in the severity: beyond about three times
+# the 30-year baseline they come from the fitted tails alone
+const SEVERITY_CAP_YEARS = 100.0
+
+"""
+    severity(T) -> Float64
+
+The severity of a cell-day in joint extreme with return period `T` years:
+1 + log10(T / THRESHOLD_RETURN_PERIOD), with `T` held between the threshold
+and SEVERITY_CAP_YEARS. Every extreme cell-day counts at least 1, and a
+100-year day about 4.26 (manual, Step 4).
+"""
+severity(T::Real) = 1 + log10(clamp(T, THRESHOLD_RETURN_PERIOD, SEVERITY_CAP_YEARS) /
+                              THRESHOLD_RETURN_PERIOD)
+
 const COPULA_FAMILIES = (:clayton => Copulas.ClaytonCopula, :frank => Copulas.FrankCopula,
                          :gumbel => Copulas.GumbelCopula, :joe => Copulas.JoeCopula)
 
@@ -1221,7 +1239,8 @@ A band's share of the national values. `results` holds `classify_cell`'s
 output for each cell, and `shares` each cell's countries, as pairs of country
 code and the cell's area weight in that country; a cell on a border counts for
 each of its countries. `daily` has the area in joint extreme per country, day
-and event type, only where it is above zero; `peak` has the highest return
+and event type, only where it is above zero, and that area weighted by each
+cell-day's `severity`; `peak` has the highest return
 period per country, year and event type, over every cell the country shares
 in, only where one is defined.
 """
@@ -1231,12 +1250,16 @@ function band_partials(results::AbstractVector, shares::AbstractVector,
     day_years = year.(dates[days])
     years = unique(day_years)
     year_index = day_years .- first(years) .+ 1
-    acc = Dict{Tuple{String, String}, Tuple{Vector{Float64}, Vector{Float64}}}()
+    acc = Dict{Tuple{String, String}, NTuple{3, Vector{Float64}}}()
     for (k, res) in enumerate(results), (country, a) in shares[k], e in EVENT_TYPES
-        area, peak = get!(() -> (zeros(n), fill(NaN, length(years))), acc, (country, e.name))
+        area, severe, peak = get!(() -> (zeros(n), zeros(n), fill(NaN, length(years))),
+                                  acc, (country, e.name))
         r = res[e.name]
         @inbounds for t in 1:n
-            r.extreme[t] && (area[t] += a)
+            if r.extreme[t]
+                area[t] += a
+                severe[t] += a * severity(r.T[t])
+            end
             T = r.T[t]
             # Highest defined return period; true also while the peak is NaN
             if !isnan(T) && !(T <= peak[year_index[t]])
@@ -1245,12 +1268,12 @@ function band_partials(results::AbstractVector, shares::AbstractVector,
         end
     end
     daily = DataFrame(country_code = String[], date = Date[], event_type = String[],
-                      extreme_area = Float64[])
+                      extreme_area = Float64[], severity_area = Float64[])
     peak = DataFrame(country_code = String[], year = Int[], event_type = String[],
                      peak_return_period_years = Float64[])
-    for ((country, etype), (area, peaks)) in sort!(collect(acc); by = first)
+    for ((country, etype), (area, severe, peaks)) in sort!(collect(acc); by = first)
         for t in 1:n
-            area[t] > 0 && push!(daily, (country, dates[days[t]], etype, area[t]))
+            area[t] > 0 && push!(daily, (country, dates[days[t]], etype, area[t], severe[t]))
         end
         for (i, y) in enumerate(years)
             isnan(peaks[i]) || push!(peak, (country, y, etype, peaks[i]))
@@ -1421,8 +1444,8 @@ end
 The national values (manual, Step 4) from the checkpoints of every band in
 `bands`, which must all be done. `country_areas` has each country's code and
 total area weight A, the sum of its cells' area weights in it. One row per country, year of `main`
-and event type, with `extreme_area_days`, `peak_extent` and
-`peak_return_period_years` (missing where the type cannot occur).
+and event type, with `extreme_area_days`, `severity_area_days`, `peak_extent`
+and `peak_return_period_years` (missing where the type cannot occur).
 """
 function combine_bands(out_dir::String, bands::AbstractVector{UnitRange{Int}},
                        country_areas::DataFrame; main::UnitRange{Int} = MAIN_YEARS)
@@ -1439,12 +1462,14 @@ function combine_bands(out_dir::String, bands::AbstractVector{UnitRange{Int}},
         DuckDB.register_data_frame(con, grid, "grid")
         return DataFrame(DBInterface.execute(con, """
             WITH day_area AS (
-                SELECT country_code, date, event_type, sum(extreme_area) AS area
+                SELECT country_code, date, event_type, sum(extreme_area) AS area,
+                       sum(severity_area) AS severity
                 FROM read_parquet($(files("_daily.parquet")))
                 GROUP BY ALL),
             year_area AS (
                 SELECT country_code, year(date) AS year, event_type,
-                       sum(area) AS area_days, max(area) AS peak_area
+                       sum(area) AS area_days, sum(severity) AS severity_days,
+                       max(area) AS peak_area
                 FROM day_area
                 GROUP BY ALL),
             year_peak AS (
@@ -1454,6 +1479,7 @@ function combine_bands(out_dir::String, bands::AbstractVector{UnitRange{Int}},
                 GROUP BY ALL)
             SELECT g.country_code, g.year, g.event_type,
                    coalesce(a.area_days, 0) / g.area AS extreme_area_days,
+                   coalesce(a.severity_days, 0) / g.area AS severity_area_days,
                    coalesce(a.peak_area, 0) / g.area AS peak_extent,
                    p.peak_return_period_years
             FROM grid g

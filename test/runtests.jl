@@ -542,9 +542,9 @@ end
     result(extreme_days, T) = Dict(e.name => (extreme = BitVector([t in extreme_days for t in 1:n]),
                                               T = copy(T)) for e in HT.EVENT_TYPES)
     T1 = fill(0.01, n)
-    T1[2] = 0.1
+    T1[1], T1[2] = 0.06, 0.1
     T2 = fill(NaN, n)
-    T2[400] = 5.0
+    T2[2], T2[400] = 0.06, 5.0
     results = [result([1, 2], T1), result([2, 400], T2), result(Int[], fill(NaN, n))]
     daily, peak = HT.band_partials(results, [["AAA" => 1.0], ["AAA" => 0.5], ["BBB" => 2.0]],
                                    dates, 1:n)
@@ -554,10 +554,23 @@ end
         @test flood.country_code == ["AAA", "AAA", "AAA"]
         @test flood.date == [dates[1], dates[2], dates[400]]
         @test flood.extreme_area == [1.0, 1.5, 0.5]
+        s = HT.severity
+        @test flood.severity_area ≈ [s(0.06), s(0.1) + 0.5 * s(0.06), 0.5 * s(5.0)]
         pf = peak[peak.event_type .== "Flood", :]
         @test pf.country_code == ["AAA", "AAA"] && pf.year == [1980, 1981]
         @test pf.peak_return_period_years == [0.1, 5.0]
         @test !("BBB" in daily.country_code) && !("BBB" in peak.country_code)
+    end
+
+    @testset "severity of an extreme cell-day" begin
+        T95 = 1 / (365.25 * 0.05)
+        @test HT.THRESHOLD_RETURN_PERIOD ≈ T95
+        # At the threshold it counts 1, and one more for each factor of 10
+        @test HT.severity(T95) ≈ 1.0
+        @test HT.severity(10T95) ≈ 2.0
+        # Never below 1, and no higher than at 100 years, infinity included
+        @test HT.severity(0.01) ≈ 1.0
+        @test HT.severity(1e6) ≈ HT.severity(Inf) ≈ HT.severity(100.0) ≈ 1 + log10(100 / T95)
     end
 
     @testset "a cell on a border counts for each country" begin
@@ -582,7 +595,8 @@ end
         write_band(1:4, daily[1:0, :], peak[1:0, :]; chunk = "cells_201-400")
         # A second band adds to AAA's second day and raises its 1980 peak
         write_band(5:8,
-            DataFrame(country_code = ["AAA"], date = [dates[2]], event_type = ["Flood"], extreme_area = [0.5]),
+            DataFrame(country_code = ["AAA"], date = [dates[2]], event_type = ["Flood"],
+                      extreme_area = [0.5], severity_area = [1.5]),
             DataFrame(country_code = ["AAA"], year = [1980], event_type = ["Flood"],
                       peak_return_period_years = [0.2]))
         areas = DataFrame(country_code = ["AAA", "BBB"], area = [2.0, 2.0])
@@ -591,6 +605,8 @@ end
         row(c, y, t) = only(eachrow(tab[(tab.country_code .== c) .& (tab.year .== y) .& (tab.event_type .== t), :]))
         f80 = row("AAA", 1980, "Flood")
         @test f80.extreme_area_days ≈ (1.0 + 1.5 + 0.5) / 2
+        s = HT.severity
+        @test f80.severity_area_days ≈ (s(0.06) + s(0.1) + 0.5 * s(0.06) + 1.5) / 2
         @test f80.peak_extent ≈ 1.0
         @test f80.peak_return_period_years ≈ 0.2
         f81 = row("AAA", 1981, "Flood")
@@ -599,6 +615,7 @@ end
         @test row("AAA", 1980, "Storm").extreme_area_days ≈ (1.0 + 1.5) / 2
         b = row("BBB", 1980, "Flood")
         @test b.extreme_area_days == 0 && b.peak_extent == 0 && ismissing(b.peak_return_period_years)
+        @test b.severity_area_days == 0
         # Every band must be done
         @test_throws ErrorException HT.combine_bands(out, [1:4, 9:12], areas; main = 1980:1981)
     end
@@ -642,6 +659,10 @@ end
         tab2 = HT.combine_bands(out, [2:3], country_areas; main = 1953:1954)
         @test tab2.country_code == tab.country_code && tab2.event_type == tab.event_type
         @test tab2.extreme_area_days ≈ tab.extreme_area_days
+        @test tab2.severity_area_days ≈ tab.severity_area_days
+        # At least 1 for each extreme cell-day, at most the 100-year value
+        @test all(tab.extreme_area_days .<= tab.severity_area_days .+ 1e-9)
+        @test all(tab.severity_area_days .<= HT.severity(100.0) .* tab.extreme_area_days .+ 1e-9)
         @test tab2.peak_extent ≈ tab.peak_extent
         @test isequal(tab2.peak_return_period_years, tab.peak_return_period_years)
         @test nrow(tab) == 2 * 2 * 8
